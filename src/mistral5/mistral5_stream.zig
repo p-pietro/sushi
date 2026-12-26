@@ -192,6 +192,15 @@ fn packedRow(spans: []const RaggedExpertSpan, expert: usize) usize {
 /// Per-slot tables of a ragged slab: `expert_h`, 4 offsets, scale mode, LUT, `row_off`, `esc_off`.
 const ragged_slot_table_bytes: u64 = 4 + 4 * 4 + 1 + 4 + 4 + 4;
 
+/// Pieces a ragged expert's read is cut into, so the pool's workers share one miss.
+const ragged_read_chunk: usize = 1 << 20;
+
+/// Bounce bytes for `len` file bytes at `start`, read from the page under `start` into a page of the bounce:
+/// only then does an uncached read land straight in its destination, with no pass through scratch.
+fn raggedWindow(start: u64, len: u64) usize {
+    return std.mem.alignForward(usize, @intCast(start % expert_io.align_bytes + len), expert_io.align_bytes);
+}
+
 /// Spends `budget` bytes, or where that is less the bytes of `slots` uniform `max_h`-row slots per
 /// layer. A layer goes whole and packed (`experts` slots over `packed_rows`), cheapest first, while
 /// every other layer keeps at least `slots`; the bytes left over become extra slots for the rest.
@@ -692,7 +701,7 @@ pub const StreamEngine = struct {
     pair1_spans: []Pair1ExpertSpan = &.{},
     dense_spans: []DenseExpertSpan = &.{},
     ragged_spans: []RaggedExpertSpan = &.{},
-    ragged_bounce: []u8 = &.{},
+    ragged_bounce: []align(expert_io.align_bytes) u8 = &.{},
     route_scratch: RouteScratch = .{},
     // Per-forward telemetry accumulators (reset in `beginForward`, flushed in `finishForward`).
     fwd_start_ns: u64 = 0,
@@ -961,8 +970,8 @@ pub const StreamEngine = struct {
             built_layers += 1;
         }
 
-        const ragged_bounce: []u8 = if (layout == .ragged and max_ragged_expert_bytes > 0)
-            try allocator.alloc(u8, max_ragged_expert_bytes * @as(usize, @min(slots, @as(u16, 16))))
+        const ragged_bounce: []align(expert_io.align_bytes) u8 = if (layout == .ragged and max_ragged_expert_bytes > 0)
+            try allocator.alignedAlloc(u8, .fromByteUnits(expert_io.align_bytes), raggedWindow(expert_io.align_bytes - 1, max_ragged_expert_bytes) * @as(usize, @min(slots, @as(u16, 16))))
         else
             &.{};
         errdefer if (ragged_bounce.len != 0) allocator.free(ragged_bounce);
@@ -1005,7 +1014,10 @@ pub const StreamEngine = struct {
                 .allow_auto = slots < num_experts and expert_plan.shared().pick_tolerance == 0,
             }),
             .fds = fds,
-            .io_pool = expert_io.IoPool.init(allocator, expert_io.IoPool.default_workers),
+            .io_pool = if (layout == .ragged)
+                expert_io.IoPool.initWithChunk(allocator, expert_io.IoPool.default_workers, ragged_read_chunk)
+            else
+                expert_io.IoPool.init(allocator, expert_io.IoPool.default_workers),
             .layers = layers,
             .pair1_spans = pair1_spans,
             .dense_spans = dense_spans,
@@ -2081,7 +2093,7 @@ pub const StreamEngine = struct {
                     var bounce_pos: usize = 0;
                     while (chunk_end < misses.len) {
                         const span = self.ragged_spans[self.spanIndex(moe_idx, misses[chunk_end].expert)];
-                        const need: usize = span.total_len;
+                        const need = raggedWindow(span.start, span.total_len);
                         if (bounce_pos + need > self.ragged_bounce.len) {
                             if (chunk_end == i) {
                                 // Grow bounce if a single expert somehow exceeded initial cap.
@@ -2098,10 +2110,11 @@ pub const StreamEngine = struct {
                     for (i..chunk_end) |k| {
                         const span = self.ragged_spans[self.spanIndex(moe_idx, misses[k].expert)];
                         if (span.total_len == 0) continue;
+                        const head: usize = @intCast(span.start % expert_io.align_bytes);
                         ops[n_ops] = .{
                             .fd = self.fds[span.file_idx],
-                            .offset = span.start,
-                            .dst = self.ragged_bounce[bounce_offs[k]..][0..span.total_len],
+                            .offset = span.start - head,
+                            .dst = self.ragged_bounce[bounce_offs[k]..][0 .. head + span.total_len],
                         };
                         n_ops += 1;
                         total_bytes += span.total_len;
@@ -2119,7 +2132,7 @@ pub const StreamEngine = struct {
                         const m_entry = misses[k];
                         const s = m_entry.slot.index();
                         const span = layer_spans[m_entry.expert.index()];
-                        const raw = self.ragged_bounce[bounce_offs[k]..][0..span.total_len];
+                        const raw = self.ragged_bounce[bounce_offs[k] + @as(usize, @intCast(span.start % expert_io.align_bytes)) ..][0..span.total_len];
                         const row = if (b.is_packed) packedRow(layer_spans, m_entry.expert.index()) else s * b.max_h;
                         const held: usize = if (b.is_packed) heldRows(span.h) else b.max_h;
                         if (b.is_packed) {
