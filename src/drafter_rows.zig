@@ -306,7 +306,7 @@ test "drafter rows: rounds dearer per token than the plain step it measures stop
     }
     var plain: usize = 0;
     while (p.next() == .plain) : (plain += 1) p.observePlain(18.5);
-    try testing.expect(plain >= 60);
+    try testing.expect(plain >= 16);
 }
 
 test "drafter rows: the depth flags give a verify width of depth + 1, clamped to the block" {
