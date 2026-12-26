@@ -11,6 +11,10 @@ pub const max_dim: c_int = 8192;
 
 pub const fused_write_read_enabled = true;
 
+/// Set once a GPU grants the fused kernel a smaller group than `readThreads` asks (768 at dim > 2048
+/// on M1..M4): from then on `writeReadRotated` is the write then the read, the same arithmetic.
+var fused_refused: bool = false;
+
 pub const PendingWrite = struct {
     update: Arr,
     extra: ?Arr = null,
@@ -179,25 +183,33 @@ pub fn writeReadRotated(streams: Arr, p: PendingWrite, max_forget: f32, first: R
     if (p.extra) |e| try mlp.check(e, .bfloat16, &.{ v.rows, v.d });
     try mlp.check(p.wr, .float32, &.{3});
     try mlp.check(p.ret, .float32, &.{3});
-    var cfg = readConfig(v.rows, v.d);
-    try cfg.addOutput(&.{ v.rows, 3 * v.d }, .float32);
-    const out_shape = [_]c_int{ v.n_out, v.rows, v.d };
-    const out_slice = if (v.n_out > 1) out_shape[0..3] else out_shape[1..3];
-    try cfg.addOutput(out_slice, .bfloat16);
-    try cfg.addTemplate("ROTATE0", .{ .boolean = rotate_first });
-    try cfg.addTemplate("ROTATE1", .{ .boolean = rotate_second });
-    try cfg.addTemplate("D", .{ .int = v.d });
-    try cfg.addTemplate("MAX_FORGET", .{ .int = @bitCast(max_forget) });
-    try cfg.addTemplate("EXTRA", .{ .boolean = p.extra != null });
-    try cfg.addTemplate("EPS", .{ .int = @bitCast(first.eps) });
-    try cfg.addTemplate("EPS2", .{ .int = @bitCast(v.second.eps) });
-    try cfg.addTemplate("DUAL", .{ .boolean = shortcut != null });
-    try cfg.addTemplate("ROT_EXTRA", .{ .int = rot_extra });
-    const out = api.core_mod.handle(try api.core_mod.fresh(.bfloat16, out_slice));
-    errdefer api.free(out);
-    const inputs = [_]Arr{ p.update, p.extra orelse p.update, p.wr, p.ret, first.logits, first.weight, v.second.logits, v.second.weight };
-    try api.launchInPlace(try kernel(write_read_spec), &inputs, &cfg, &.{ streams, out });
-    return out;
+    if (!fused_refused) fused: {
+        var cfg = readConfig(v.rows, v.d);
+        try cfg.addOutput(&.{ v.rows, 3 * v.d }, .float32);
+        const out_shape = [_]c_int{ v.n_out, v.rows, v.d };
+        const out_slice = if (v.n_out > 1) out_shape[0..3] else out_shape[1..3];
+        try cfg.addOutput(out_slice, .bfloat16);
+        try cfg.addTemplate("ROTATE0", .{ .boolean = rotate_first });
+        try cfg.addTemplate("ROTATE1", .{ .boolean = rotate_second });
+        try cfg.addTemplate("D", .{ .int = v.d });
+        try cfg.addTemplate("MAX_FORGET", .{ .int = @bitCast(max_forget) });
+        try cfg.addTemplate("EXTRA", .{ .boolean = p.extra != null });
+        try cfg.addTemplate("EPS", .{ .int = @bitCast(first.eps) });
+        try cfg.addTemplate("EPS2", .{ .int = @bitCast(v.second.eps) });
+        try cfg.addTemplate("DUAL", .{ .boolean = shortcut != null });
+        try cfg.addTemplate("ROT_EXTRA", .{ .int = rot_extra });
+        const out = api.core_mod.handle(try api.core_mod.fresh(.bfloat16, out_slice));
+        const inputs = [_]Arr{ p.update, p.extra orelse p.update, p.wr, p.ret, first.logits, first.weight, v.second.logits, v.second.weight };
+        api.launchInPlace(try kernel(write_read_spec), &inputs, &cfg, &.{ streams, out }) catch |err| {
+            api.free(out);
+            if (err != error.ThreadGroupTooLarge) return err;
+            fused_refused = true;
+            break :fused;
+        };
+        return out;
+    }
+    try writeWithForget(streams, p.update, p.extra, p.wr, p.ret, max_forget);
+    return readWithExtra(streams, first, shortcut, rotate_first, rotate_second, rot_extra);
 }
 
 pub fn writeReadout(streams: Arr, p: PendingWrite, final: Read, max_forget: f32) !Arr {
@@ -299,6 +311,57 @@ test "mistral5 wide dual read keeps mixer and shortcut weights distinct through 
         const weight: f32 = @floatFromInt(1 + 16 * (i / (2 * d)) + i % d % 13);
         try std.testing.expectEqual(if (i / d % 2 == 0) weight else -weight, v);
     }
+}
+
+test "mistral5 wide write_read is the write then the read when the GPU grants the fused kernel a smaller group" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    const seam = api.kernel_mod.testPtrs();
+    defer {
+        seam.grant_cap.* = std.math.maxInt(usize);
+        seam.grant_cap_name.* = "";
+        fused_refused = false;
+    }
+
+    const d = 5632;
+    var x: [2][3 * d]f32 = undefined;
+    var u: [2][d]f32 = undefined;
+    var w: [d]f32 = undefined;
+    for (&x, &u, 0..) |*xr, *ur, r| {
+        for (xr, 0..) |*v, i| v.* = @as(f32, @floatFromInt((i * 7 + r) % 23)) - 11;
+        for (ur, 0..) |*v, i| v.* = @as(f32, @floatFromInt((i * 5 + r) % 9)) - 4;
+    }
+    for (&w, 0..) |*v, i| v.* = @floatFromInt(1 + i % 13);
+    const uf = try api.newData(&u, &.{ 2, d }, .float32);
+    defer api.free(uf);
+    const update = try api.astype(uf, .bfloat16);
+    defer api.free(update);
+    const wf = try api.newData(&w, &.{d}, .float32);
+    defer api.free(wf);
+    const weight = try api.astype(wf, .bfloat16);
+    defer api.free(weight);
+    const gates = try api.newData(&[_]f32{ 0.5, -1, 2 }, &.{3}, .float32);
+    defer api.free(gates);
+    const first: Read = .{ .logits = gates, .weight = weight, .eps = 1e-5 };
+
+    var got: [2]Arr = @splat(api.none);
+    defer for (got) |a| api.free(a);
+    var streams: [2]Arr = @splat(api.none);
+    defer for (streams) |a| api.free(a);
+    for (&got, &streams, [_]usize{ std.math.maxInt(usize), 576 }) |*y, *s, cap| {
+        seam.grant_cap.* = cap;
+        seam.grant_cap_name.* = "sushi_mistral5_wide_write_read";
+        s.* = try api.newData(&x, &.{ 2, 3 * d }, .float32);
+        y.* = try writeReadRotated(s.*, .{ .update = update, .wr = gates, .ret = gates }, 0.1, first, first, false, true, 1);
+        try api.synchronize(api.stream());
+    }
+    try std.testing.expect(fused_refused);
+    try std.testing.expectEqualSlices(u8, try api.data(u8, got[0]), try api.data(u8, got[1]));
+    try std.testing.expectEqualSlices(u8, try api.data(u8, streams[0]), try api.data(u8, streams[1]));
 }
 
 test "mistral5 wide H128 matches standalone Fast8 on Nano and Flash" {
