@@ -444,8 +444,12 @@ pub const SoloPolicy = struct {
         std.debug.assert(draft_ladder[ladder_start_rung] == spec_types.default_block);
     }
 
+    /// A streamed plain episode is short (16 tokens, 64 at most): a losing window there is a few SSD misses or a
+    /// hard stretch of text, and 64..512 serial tokens cost more than the trial that would have ended them.
     pub const gate_cfg: cost_model.EpisodeConfig = .{
         .margin = 0.12,
+        .retrial_tokens = 16,
+        .retrial_cap = 64,
         .episode_reprice = true,
         .fast_backoff = .{
             .only_on_loss = true,
