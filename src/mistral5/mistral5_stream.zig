@@ -177,6 +177,55 @@ const SlabCursor = struct {
     }
 };
 
+/// Rows a cached ragged expert holds: a dead expert keeps one neutral 32-row block.
+inline fn heldRows(h: u32) usize {
+    return @max(h, 32);
+}
+
+/// First row of `expert` in a packed layer, where every expert owns exactly its own rows.
+fn packedRow(spans: []const RaggedExpertSpan, expert: usize) usize {
+    var row: usize = 0;
+    for (spans[0..expert]) |sp| row += heldRows(sp.h);
+    return row;
+}
+
+/// Per-slot tables of a ragged slab: `expert_h`, 4 offsets, scale mode, LUT, `row_off`, `esc_off`.
+const ragged_slot_table_bytes: u64 = 4 + 4 * 4 + 1 + 4 + 4 + 4;
+
+/// Spends the bytes of `slots` uniform `max_h`-row slots per layer, layer by layer. A layer goes
+/// whole and packed (`experts` slots over `packed_rows`), cheapest first, while every other layer
+/// keeps at least `slots`; the bytes that frees become extra slots for the rest.
+fn planRaggedSlots(out: []u16, packed_rows: []const u64, max_h: []const u32, slots: u16, experts: u16, row_bytes: u64) void {
+    @memset(out, slots);
+    if (slots >= experts) return;
+    var slack: i64 = 0;
+    while (true) {
+        var best: ?usize = null;
+        var best_net: i64 = 0;
+        for (out, packed_rows, max_h, 0..) |n, rows, h, l| {
+            if (n == experts) continue;
+            const whole: i64 = @intCast(rows * row_bytes + experts * ragged_slot_table_bytes);
+            const uniform: i64 = @intCast(slots * (h * row_bytes + ragged_slot_table_bytes));
+            const net = whole - uniform;
+            if (net <= slack and (best == null or net < best_net)) {
+                best = l;
+                best_net = net;
+            }
+        }
+        out[best orelse break] = experts;
+        slack -= best_net;
+    }
+    var slot_bytes: u64 = 0;
+    for (out, max_h) |n, h| {
+        if (n != experts) slot_bytes += h * row_bytes + ragged_slot_table_bytes;
+    }
+    if (slot_bytes == 0) return;
+    const grown: u16 = @intCast(@min(experts, slots + @as(u64, @intCast(slack)) / slot_bytes));
+    for (out) |*n| {
+        if (n.* != experts) n.* = grown;
+    }
+}
+
 pub const FileSpan = struct {
     file_idx: u16 = 0,
     offset: u64 = 0,
@@ -246,10 +295,10 @@ const RaggedSlotBank = struct {
     off_ws1: usize = 0,
     off_ws2: usize = 0,
     off_expert_h: usize = 0,
-    slot_w1: usize = 0,
-    slot_w2: usize = 0,
-    slot_ws1: usize = 0,
-    slot_ws2: usize = 0,
+    /// `w1_offs16`, `w2_offs16`, `ws1_offs`, `ws2_offs`.
+    off_offs: [4]usize = @splat(0),
+    /// Every expert owns its own rows (`packedRow`); otherwise slot `s` starts at row `s * max_h`.
+    is_packed: bool = false,
 
     fn freeScales(s: *const lossless.Scales) void {
         freeAll(&.{ s.raw, s.codes, s.scale_mode, s.lut, s.row_base, s.row_off, s.esc_off, s.esc_idx, s.esc_val });
@@ -816,6 +865,12 @@ pub const StreamEngine = struct {
         const layer_max_hs = try allocator.alloc(u32, num_moe);
         defer allocator.free(layer_max_hs);
         @memset(layer_max_hs, m.expert_hidden_dim);
+        const layer_rows = try allocator.alloc(u64, num_moe);
+        defer allocator.free(layer_rows);
+        @memset(layer_rows, 0);
+        const layer_slots = try allocator.alloc(u16, num_moe);
+        defer allocator.free(layer_slots);
+        @memset(layer_slots, slots);
 
         var max_ragged_expert_bytes: usize = 0;
 
@@ -912,6 +967,7 @@ pub const StreamEngine = struct {
                     const h = heights_buf[global_e.index()];
                     if (h > 7168 or h > m.expert_hidden_dim or h % 32 != 0) return error.InvalidWeightShape;
                     max_h = @max(max_h, h);
+                    layer_rows[moe_idx] += heldRows(h);
                     const start_rel = offsets_buf[global_e.index()];
                     const end_rel = offsets_buf[global_e.index() + 1];
                     if (end_rel < start_rel) return error.InvalidExpertOffset;
@@ -940,6 +996,7 @@ pub const StreamEngine = struct {
                 layer_max_hs[moe_idx] = max_h;
                 moe_idx += 1;
             }
+            planRaggedSlots(layer_slots, layer_rows, layer_max_hs, slots, num_experts, m.latent_dim + m.latent_dim / 16);
         }
 
         const fds = try lookup.files.toOwnedSlice(allocator);
@@ -971,7 +1028,8 @@ pub const StreamEngine = struct {
 
         var total_cache_bytes: u64 = 0;
         for (layers, 0..) |*lc, li| {
-            lc.* = try initLayerCache(allocator, layout, slots, num_experts, m.latent_dim, layer_max_hs[li], layouts[li], cache_policy);
+            const whole = if (layout == .ragged and layer_slots[li] == num_experts) ragged_spans[li * num_experts ..][0..num_experts] else null;
+            lc.* = try initLayerCache(allocator, layout, layer_slots[li], num_experts, m.latent_dim, layer_max_hs[li], layouts[li], cache_policy, whole);
             total_cache_bytes += lc.slab.allocated_bytes;
             built_layers += 1;
         }
@@ -1009,7 +1067,7 @@ pub const StreamEngine = struct {
             .full_num_experts = full_experts,
             .latent_dim = m.latent_dim,
             .max_hidden_dim = m.expert_hidden_dim,
-            .slots_per_layer = slots,
+            .slots_per_layer = std.mem.min(u16, layer_slots),
             .cache_bytes = total_cache_bytes,
             .bias_ctrl = expert_bias_ctrl.BiasController.init(allocator, .{
                 .layers = num_moe,
@@ -1032,11 +1090,12 @@ pub const StreamEngine = struct {
         errdefer self.route_scratch.deinit(allocator);
         try self.warmCache(model_dir);
         expert_stats.shared().process.engine(true, total_cache_bytes);
-        log.info("[mistral5-stream] layout={s} layers={d} experts={d} slots/layer={d} cache={d:.3} GB fds={d}\n", .{
+        log.info("[mistral5-stream] layout={s} layers={d} experts={d} slots/layer={d} whole={d} cache={d:.3} GB fds={d}\n", .{
             @tagName(layout),
             num_moe,
             num_experts,
-            slots,
+            self.slots_per_layer,
+            std.mem.count(u16, layer_slots, &.{num_experts}),
             @as(f64, @floatFromInt(total_cache_bytes)) / 1e9,
             fds.len,
         });
@@ -2427,15 +2486,21 @@ pub const StreamEngine = struct {
                     // Unpack weights and losslessly decode Mode 0/1/2 scales into Mode-0 slot storage.
                     const expert_h_slice = std.mem.bytesAsSlice(u32, slab_bytes[b.off_expert_h..][0 .. @as(usize, lc.slots) * 4]);
                     const l_dim: usize = self.latent_dim;
+                    const layer_spans = self.ragged_spans[moe_idx * self.num_experts ..][0..self.num_experts];
                     for (i..chunk_end) |k| {
                         const m_entry = misses[k];
                         const s = m_entry.slot.index();
-                        const span = self.ragged_spans[self.spanIndex(moe_idx, m_entry.expert)];
+                        const span = layer_spans[m_entry.expert.index()];
                         const raw = self.ragged_bounce[bounce_offs[k]..][0..span.total_len];
-                        const w1_dst = slab_bytes[b.off_w1 + s * b.slot_w1 ..][0..b.slot_w1];
-                        const w2_dst = slab_bytes[b.off_w2 + s * b.slot_w2 ..][0..b.slot_w2];
-                        const ws1_dst = slab_bytes[b.off_ws1 + s * b.slot_ws1 ..][0..b.slot_ws1];
-                        const ws2_dst = slab_bytes[b.off_ws2 + s * b.slot_ws2 ..][0..b.slot_ws2];
+                        const row = if (b.is_packed) packedRow(layer_spans, m_entry.expert.index()) else s * b.max_h;
+                        const held: usize = if (b.is_packed) heldRows(span.h) else b.max_h;
+                        if (b.is_packed) {
+                            for (b.off_offs) |off| std.mem.bytesAsSlice(u32, slab_bytes[off..][0 .. @as(usize, lc.slots) * 4])[s] = @intCast(row * (l_dim / 32));
+                        }
+                        const w1_dst = slab_bytes[b.off_w1 + row * (l_dim / 2) ..][0 .. held * (l_dim / 2)];
+                        const w2_dst = slab_bytes[b.off_w2 + row * (l_dim / 2) ..][0 .. held * (l_dim / 2)];
+                        const ws1_dst = slab_bytes[b.off_ws1 + row * (l_dim / 32) ..][0 .. held * (l_dim / 32)];
+                        const ws2_dst = slab_bytes[b.off_ws2 + row * (l_dim / 32) ..][0 .. held * (l_dim / 32)];
                         if (span.h == 0) {
                             // Dead ragged expert: install 1 neutral 32-row zero block with scale 127.
                             expert_h_slice[s] = 32;
@@ -2661,6 +2726,8 @@ fn initLayerCache(
     max_h: u32,
     strides: SlotLayout,
     policy: cache_mod.EvictionPolicy,
+    /// The layer's ragged spans when it holds every expert, each in exactly its own rows.
+    whole: ?[]const RaggedExpertSpan,
 ) !LayerCache {
     var cache = try GroupCache.initWithPolicy(allocator, slots, num_experts, policy);
     errdefer cache.deinit();
@@ -2721,11 +2788,12 @@ fn initLayerCache(
         return finishLayerCache(cache, slots, num_experts, slab, spec_offset, .{ .dense = b }, max_h);
     }
 
-    // Compacted ragged slot bank (Mode 0 decoded scales in slab; fixed per-slot stride).
-    const off_w1 = cur.next(s_u * slot_w1);
-    const off_w2 = cur.next(s_u * slot_w2);
-    const off_ws1 = cur.next(s_u * slot_ws1);
-    const off_ws2 = cur.next(s_u * slot_ws2);
+    // Compacted ragged slot bank (Mode 0 decoded scales in slab; `max_h` rows per slot unless packed).
+    const rows: usize = if (whole) |spans| packedRow(spans, spans.len) else s_u * h_u;
+    const off_w1 = cur.next(rows * (l_u / 2));
+    const off_w2 = cur.next(rows * (l_u / 2));
+    const off_ws1 = cur.next(rows * (l_u / 32));
+    const off_ws2 = cur.next(rows * (l_u / 32));
     const off_expert_h = cur.next(s_u * 4);
     const off_w1_offs = cur.next(s_u * 4);
     const off_w2_offs = cur.next(s_u * 4);
@@ -2750,12 +2818,14 @@ fn initLayerCache(
     const w2_offs_host = std.mem.bytesAsSlice(u32, bytes[off_w2_offs..][0 .. s_u * 4]);
     const ws1_offs_host = std.mem.bytesAsSlice(u32, bytes[off_ws1_offs..][0 .. s_u * 4]);
     const ws2_offs_host = std.mem.bytesAsSlice(u32, bytes[off_ws2_offs..][0 .. s_u * 4]);
+    // A packed layer points each slot at its expert's rows when it fills.
     for (0..s_u) |s| {
+        const row = if (whole == null) s * h_u else 0;
         expert_h_host[s] = 32;
-        w1_offs_host[s] = @intCast(s * (slot_w1 / 16));
-        w2_offs_host[s] = @intCast(s * (slot_w2 / 16));
-        ws1_offs_host[s] = @intCast(s * slot_ws1);
-        ws2_offs_host[s] = @intCast(s * slot_ws2);
+        w1_offs_host[s] = @intCast(row * (l_u / 32));
+        w2_offs_host[s] = @intCast(row * (l_u / 32));
+        ws1_offs_host[s] = @intCast(row * (l_u / 32));
+        ws2_offs_host[s] = @intCast(row * (l_u / 32));
     }
 
     var rb = RaggedSlotBank{
@@ -2765,10 +2835,8 @@ fn initLayerCache(
         .off_ws1 = off_ws1,
         .off_ws2 = off_ws2,
         .off_expert_h = off_expert_h,
-        .slot_w1 = slot_w1,
-        .slot_w2 = slot_w2,
-        .slot_ws1 = slot_ws1,
-        .slot_ws2 = slot_ws2,
+        .off_offs = .{ off_w1_offs, off_w2_offs, off_ws1_offs, off_ws2_offs },
+        .is_packed = whole != null,
         .bank = .{
             .max_h = @intCast(max_h),
             .expert_h = api.none,
@@ -2786,14 +2854,14 @@ fn initLayerCache(
     errdefer rb.deinit();
 
     rb.bank.expert_h = try api.wrapExternalSlab(slab, off_expert_h, &.{s_i}, .uint32);
-    rb.bank.w1_data = try api.wrapExternalSlab(slab, off_w1, &.{ s_i, @intCast(slot_w1) }, .uint8);
-    rb.bank.w2_data = try api.wrapExternalSlab(slab, off_w2, &.{ s_i, @intCast(slot_w2) }, .uint8);
+    rb.bank.w1_data = try api.wrapExternalSlab(slab, off_w1, &.{ @intCast(rows), @intCast(l_u / 2) }, .uint8);
+    rb.bank.w2_data = try api.wrapExternalSlab(slab, off_w2, &.{ @intCast(rows), @intCast(l_u / 2) }, .uint8);
     rb.bank.w1_offs16 = try api.wrapExternalSlab(slab, off_w1_offs, &.{s_i}, .uint32);
     rb.bank.w2_offs16 = try api.wrapExternalSlab(slab, off_w2_offs, &.{s_i}, .uint32);
     rb.bank.ws1_offs = try api.wrapExternalSlab(slab, off_ws1_offs, &.{s_i}, .uint32);
     rb.bank.ws2_offs = try api.wrapExternalSlab(slab, off_ws2_offs, &.{s_i}, .uint32);
 
-    inline for (.{ .{ &rb.bank.ws1, off_ws1, s_u * slot_ws1 }, .{ &rb.bank.ws2, off_ws2, s_u * slot_ws2 } }) |pair| {
+    inline for (.{ .{ &rb.bank.ws1, off_ws1, rows * (l_u / 32) }, .{ &rb.bank.ws2, off_ws2, rows * (l_u / 32) } }) |pair| {
         pair[0].raw = try api.wrapExternalSlab(slab, pair[1], &.{@intCast(pair[2])}, .uint8);
         pair[0].codes = try api.wrapExternalSlab(slab, off_dummy_u8, &.{1}, .uint8);
         pair[0].scale_mode = try api.wrapExternalSlab(slab, off_mode, &.{s_i}, .uint8);
@@ -3370,11 +3438,15 @@ test "mistral5_stream: compacted ragged MXFP4 parity vs resident (Mode 0/1/2, de
     const res_bank_val = try @import("mistral5_weights.zig").bindRaggedBankForTest(&res_storage, "layers.0.", c.moe);
     const res_bank = moe_mod.Bank{ .ragged = res_bank_val };
 
-    for ([_]u16{ 4, 2 }) |cache_slots| {
+    // 10 uniform slots cost more than all 16 experts packed, so that plan holds the layer whole.
+    for ([_]u16{ 4, 2, 10 }) |cache_slots| {
         const engine = try StreamEngine.init(allocator, io, model_dir, &c, cache_slots, 0);
         defer engine.deinit();
 
-        try std.testing.expectEqual(@as(i32, -1), engine.layers[0].cache.expert_to_slot[0]);
+        const whole = cache_slots == 10;
+        try std.testing.expectEqual(if (whole) E else cache_slots, engine.layers[0].slots);
+        try std.testing.expectEqual(whole, engine.layers[0].bank.ragged.is_packed);
+        try std.testing.expectEqual(whole, engine.layers[0].cache.expert_to_slot[0] >= 0);
         for ([_]u16{ 6, 11, 4, 8 }, 0..) |e, i| {
             try std.testing.expectEqual(i < cache_slots, engine.layers[0].cache.expert_to_slot[e] >= 0);
         }
@@ -3408,7 +3480,7 @@ test "mistral5_stream: compacted ragged MXFP4 parity vs resident (Mode 0/1/2, de
                 try std.testing.expectEqual(@as(u64, 2), engine.fwd_hits);
                 try std.testing.expectEqual(@as(u64, 3), engine.total_waves);
             }
-            if (cache_slots == 4 and (ci == 0 or ci == 3)) {
+            if (whole or (cache_slots == 4 and (ci == 0 or ci == 3))) {
                 try std.testing.expectEqual(misses_before, engine.stats().misses);
             }
         }
@@ -3446,11 +3518,27 @@ test "mistral5_stream: compacted ragged MXFP4 parity vs resident (Mode 0/1/2, de
             try std.testing.expectEqualSlices(u16, try api.data(u16, ref), try api.data(u16, got));
         }
         const st = engine.stats();
-        try std.testing.expect(st.evictions > 0);
-        try std.testing.expect(st.fill_bytes > 0);
         try std.testing.expect(st.hits > 0);
-        try std.testing.expect(st.misses > 0);
+        try std.testing.expectEqual(!whole, st.evictions > 0);
+        try std.testing.expectEqual(!whole, st.fill_bytes > 0);
+        try std.testing.expectEqual(!whole, st.misses > 0);
     }
+}
+
+test "mistral5_stream: planRaggedSlots holds a pruned layer whole and grows the rest inside the uniform bytes" {
+    const max_h = [_]u32{ 128, 128, 128 };
+    const row_bytes: u64 = 64 + 64 / 16;
+    var out: [3]u16 = undefined;
+    // 16 experts, 8 uniform slots. Layer 0 packs into 640 rows against 1024; the others cannot follow.
+    planRaggedSlots(&out, &.{ 16 * 40, 16 * 120, 16 * 128 }, &max_h, 8, 16, row_bytes);
+    try std.testing.expectEqualSlices(u16, &.{ 16, 9, 9 }, &out);
+    const slot = 128 * row_bytes + ragged_slot_table_bytes;
+    try std.testing.expect(16 * 40 * row_bytes + 16 * ragged_slot_table_bytes + 2 * 9 * slot <= 3 * 8 * slot);
+    // Nothing to gain: unpruned layers, or a plan that already holds every expert.
+    planRaggedSlots(&out, &.{ 16 * 128, 16 * 128, 16 * 128 }, &max_h, 8, 16, row_bytes);
+    try std.testing.expectEqualSlices(u16, &.{ 8, 8, 8 }, &out);
+    planRaggedSlots(&out, &.{ 16 * 40, 16 * 120, 16 * 128 }, &max_h, 16, 16, row_bytes);
+    try std.testing.expectEqualSlices(u16, &.{ 16, 16, 16 }, &out);
 }
 
 pub fn testPair1Slots(src: *store.Source, dir: []const u8, m: cfg.MoeConfig, expected: u64) !void {
@@ -3766,7 +3854,7 @@ test "mistral5_stream: initLayerCache honors explicit LRU vs SLRU eviction polic
     defer @import("../test_support.zig").restoreEngine(was);
     const t = std.testing;
 
-    var slru_lc = try initLayerCache(t.allocator, .dense, 8, 32, 64, 64, .{}, .slru);
+    var slru_lc = try initLayerCache(t.allocator, .dense, 8, 32, 64, 64, .{}, .slru, null);
     defer {
         slru_lc.deinitViews();
         api.freeExternalSlab(slru_lc.slab);
@@ -3775,7 +3863,7 @@ test "mistral5_stream: initLayerCache honors explicit LRU vs SLRU eviction polic
     try t.expectEqual(cache_mod.EvictionPolicy.slru, slru_lc.cache.policy);
     try t.expectEqual(@as(u16, 6), slru_lc.cache.protected_cap);
 
-    var lru_lc = try initLayerCache(t.allocator, .dense, 8, 32, 64, 64, .{}, .lru);
+    var lru_lc = try initLayerCache(t.allocator, .dense, 8, 32, 64, 64, .{}, .lru, null);
     defer {
         lru_lc.deinitViews();
         api.freeExternalSlab(lru_lc.slab);
