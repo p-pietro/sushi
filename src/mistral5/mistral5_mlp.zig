@@ -261,6 +261,13 @@ pub fn activateScaled(x: A, clamp_scale: f32) !A {
     return activateScaledRotated(x, clamp_scale, false, .zero);
 }
 
+/// Threads a group for `threads` independent threads: a divisor where one of at least a SIMD group
+/// exists, so the launch stays a whole number of groups and a dispatch gate can make it indirect.
+fn wholeGroup(threads: c_int) c_int {
+    const whole: c_int = @intCast(std.math.gcd(@as(u32, @intCast(threads)), 256));
+    return if (whole >= 32) whole else @min(threads, 256);
+}
+
 pub fn activateScaledRotated(x: A, clamp_scale: f32, rotate: bool, k_offset: KGrainOffset) !A {
     if (api.dtype(x) != .bfloat16 or api.size(x) == 0 or api.size(x) > std.math.maxInt(c_int) or !(clamp_scale > 0) or !std.math.isFinite(clamp_scale)) return error.TensorShape;
     if (!rotate and !k_offset.isZero()) return error.TensorShape;
@@ -279,7 +286,7 @@ pub fn activateScaledRotated(x: A, clamp_scale: f32, rotate: bool, k_offset: KGr
     } else if (@rem(n, 8) == 0) {
         const groups = @divExact(n, 8);
         cfg.grid = .{ groups, 1, 1 };
-        cfg.group = .{ @min(groups, 256), 1, 1 };
+        cfg.group = .{ wholeGroup(groups), 1, 1 };
         try cfg.addTemplate("D", .{ .int = 8 });
     }
     try cfg.addOutput(api.getShape(x), .bfloat16);
@@ -430,6 +437,69 @@ pub fn expectRotationOffset(plain: A, fused: A, k_offset: KGrainOffset) !void {
     const expected = try @import("../fast8_dense.zig").rotateA16Rows(api.stream(), plain, k_offset);
     defer api.free(expected);
     try std.testing.expectEqualSlices(u16, try api.data(u16, expected), try api.data(u16, fused));
+}
+
+test "mistral5 activateScaled keeps one 7168-wide row indirect inside a dispatch gate" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    var vals: [7168]f32 = undefined;
+    for (&vals, 0..) |*v, i| v.* = (@as(f32, @floatFromInt((i * 37) % 521)) - 260) / 31;
+    const f = try api.newData(&vals, &.{ 1, vals.len }, .float32);
+    defer api.free(f);
+    const x = try api.astype(f, .bfloat16);
+    defer api.free(x);
+    const want = try activateScaled(x, 16.0);
+    defer api.free(want);
+    try api.eval(want);
+
+    const args = try api.newData(&[_]u32{ 7, 1, 1 }, &.{3}, .uint32);
+    defer api.free(args);
+    var grid: [3]u32 = @splat(0);
+    try api.beginNoKick();
+    defer api.endNoKick();
+    try std.testing.expect(try api.beginDispatchGate(args, 0, &grid, 1));
+    const got = try activateScaled(x, 16.0);
+    defer api.free(got);
+    const result = api.endDispatchGate();
+    try std.testing.expectEqual(0, result.bad);
+    try std.testing.expectEqualSlices(u32, &.{ 7, 1, 1 }, &grid);
+    try std.testing.expectEqualSlices(u16, try api.data(u16, want), try api.data(u16, got));
+}
+
+test "mistral5 residual add of one 5632-wide row stays indirect inside a dispatch gate" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+    var vals: [5632]f32 = undefined;
+    for (&vals, 0..) |*v, i| v.* = (@as(f32, @floatFromInt((i * 53) % 499)) - 249) / 17;
+    const f = try api.newData(&vals, &.{ 1, vals.len }, .float32);
+    defer api.free(f);
+    const x = try api.astype(f, .bfloat16);
+    defer api.free(x);
+    const want = try api.binary(.add, x, x);
+    defer api.free(want);
+    try api.eval(want);
+
+    // 1408 four-wide threads: 5.5 groups of 256, 11 whole groups of 128.
+    const args = try api.newData(&[_]u32{ 11, 1, 1 }, &.{3}, .uint32);
+    defer api.free(args);
+    var grid: [3]u32 = @splat(0);
+    try api.beginNoKick();
+    defer api.endNoKick();
+    try std.testing.expect(try api.beginDispatchGate(args, 0, &grid, 1));
+    const got = try api.binary(.add, x, x);
+    defer api.free(got);
+    const result = api.endDispatchGate();
+    try std.testing.expectEqual(0, result.bad);
+    try std.testing.expectEqualSlices(u32, &.{ 11, 1, 1 }, &grid);
+    try std.testing.expectEqualSlices(u16, try api.data(u16, want), try api.data(u16, got));
 }
 
 test "mistral5 activate H128 matches standalone Fast8 on Nano and Flash" {

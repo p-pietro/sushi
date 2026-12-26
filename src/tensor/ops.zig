@@ -533,6 +533,17 @@ pub fn makeCopiesAhead() Error!void {
     }
 }
 
+/// Threads a group for a flat launch of `threads`: a power of two of at least a SIMD group that divides
+/// it where one exists, so the launch is whole groups and a dispatch gate can make it indirect.
+fn wholeGroup(threads: usize, max_tg: usize) usize {
+    if (threads <= max_tg) return threads;
+    var g = std.math.floorPowerOfTwo(usize, max_tg);
+    while (g >= 32) : (g /= 2) {
+        if (threads % g == 0) return g;
+    }
+    return max_tg;
+}
+
 fn elementwise(comptime tag: []const u8, comptime n_in: usize, inputs: []const *Tensor, out_dtype: Dtype, out_shape: []const c_int) Error!*Tensor {
     const base = 2 * n_in;
     if (inputs.len != n_in) return error.TensorShape;
@@ -552,7 +563,7 @@ fn elementwise(comptime tag: []const u8, comptime n_in: usize, inputs: []const *
         p.constant(n, n_in + 1);
         const threads = (out.size() + flat_per_thread - 1) / flat_per_thread;
         const max_tg = if (pipeline.max_threads > 0) @min(pipeline.max_threads, 256) else 256;
-        core.dispatch(p, .{ .x = threads }, .{ .x = @min(threads, max_tg) });
+        core.dispatch(p, .{ .x = threads }, .{ .x = wholeGroup(threads, max_tg) });
         return out;
     }
     var narrow = out.size() <= std.math.maxInt(i32);
