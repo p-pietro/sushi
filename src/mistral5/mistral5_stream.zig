@@ -192,13 +192,15 @@ fn packedRow(spans: []const RaggedExpertSpan, expert: usize) usize {
 /// Per-slot tables of a ragged slab: `expert_h`, 4 offsets, scale mode, LUT, `row_off`, `esc_off`.
 const ragged_slot_table_bytes: u64 = 4 + 4 * 4 + 1 + 4 + 4 + 4;
 
-/// Spends the bytes of `slots` uniform `max_h`-row slots per layer, layer by layer. A layer goes
-/// whole and packed (`experts` slots over `packed_rows`), cheapest first, while every other layer
-/// keeps at least `slots`; the bytes that frees become extra slots for the rest.
-fn planRaggedSlots(out: []u16, packed_rows: []const u64, max_h: []const u32, slots: u16, experts: u16, row_bytes: u64) void {
+/// Spends `budget` bytes, or where that is less the bytes of `slots` uniform `max_h`-row slots per
+/// layer. A layer goes whole and packed (`experts` slots over `packed_rows`), cheapest first, while
+/// every other layer keeps at least `slots`; the bytes left over become extra slots for the rest.
+fn planRaggedSlots(out: []u16, packed_rows: []const u64, max_h: []const u32, slots: u16, experts: u16, row_bytes: u64, budget: u64) void {
     @memset(out, slots);
     if (slots >= experts) return;
-    var slack: i64 = 0;
+    var uniform_bytes: u64 = 0;
+    for (max_h) |h| uniform_bytes += slots * (h * row_bytes + ragged_slot_table_bytes);
+    var slack: i64 = @intCast(budget -| uniform_bytes);
     while (true) {
         var best: ?usize = null;
         var best_net: i64 = 0;
@@ -996,7 +998,7 @@ pub const StreamEngine = struct {
                 layer_max_hs[moe_idx] = max_h;
                 moe_idx += 1;
             }
-            planRaggedSlots(layer_slots, layer_rows, layer_max_hs, slots, num_experts, m.latent_dim + m.latent_dim / 16);
+            planRaggedSlots(layer_slots, layer_rows, layer_max_hs, slots, num_experts, m.latent_dim + m.latent_dim / 16, cache_budget);
         }
 
         const fds = try lookup.files.toOwnedSlice(allocator);
@@ -3525,19 +3527,22 @@ test "mistral5_stream: compacted ragged MXFP4 parity vs resident (Mode 0/1/2, de
     }
 }
 
-test "mistral5_stream: planRaggedSlots holds a pruned layer whole and grows the rest inside the uniform bytes" {
+test "mistral5_stream: planRaggedSlots holds a pruned layer whole and grows the rest inside the billed bytes" {
     const max_h = [_]u32{ 128, 128, 128 };
     const row_bytes: u64 = 64 + 64 / 16;
     var out: [3]u16 = undefined;
     // 16 experts, 8 uniform slots. Layer 0 packs into 640 rows against 1024; the others cannot follow.
-    planRaggedSlots(&out, &.{ 16 * 40, 16 * 120, 16 * 128 }, &max_h, 8, 16, row_bytes);
+    planRaggedSlots(&out, &.{ 16 * 40, 16 * 120, 16 * 128 }, &max_h, 8, 16, row_bytes, 0);
     try std.testing.expectEqualSlices(u16, &.{ 16, 9, 9 }, &out);
     const slot = 128 * row_bytes + ragged_slot_table_bytes;
     try std.testing.expect(16 * 40 * row_bytes + 16 * ragged_slot_table_bytes + 2 * 9 * slot <= 3 * 8 * slot);
+    // A bill two slots above the uniform bytes is spent as well.
+    planRaggedSlots(&out, &.{ 16 * 40, 16 * 120, 16 * 128 }, &max_h, 8, 16, row_bytes, 3 * 8 * slot + 2 * slot);
+    try std.testing.expectEqualSlices(u16, &.{ 16, 10, 10 }, &out);
     // Nothing to gain: unpruned layers, or a plan that already holds every expert.
-    planRaggedSlots(&out, &.{ 16 * 128, 16 * 128, 16 * 128 }, &max_h, 8, 16, row_bytes);
+    planRaggedSlots(&out, &.{ 16 * 128, 16 * 128, 16 * 128 }, &max_h, 8, 16, row_bytes, 3 * 8 * slot);
     try std.testing.expectEqualSlices(u16, &.{ 8, 8, 8 }, &out);
-    planRaggedSlots(&out, &.{ 16 * 40, 16 * 120, 16 * 128 }, &max_h, 16, 16, row_bytes);
+    planRaggedSlots(&out, &.{ 16 * 40, 16 * 120, 16 * 128 }, &max_h, 16, 16, row_bytes, 0);
     try std.testing.expectEqualSlices(u16, &.{ 16, 16, 16 }, &out);
 }
 
