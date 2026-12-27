@@ -451,6 +451,8 @@ pub const lossless = struct {
         \\using X4 = metal::vec<metal::remove_const_t<metal::remove_addrspace_t<metal::remove_reference_t<decltype(x[0])>>>,4>;
         \\size_t bank=size_t(simd_broadcast_first(offs16[e]))*16;
         \\M5_HOIST_META(scale_ptr);
+        \\// With RAW_SCALES every scale is a Mode-0 byte, and the code, row-base and escape paths fold away.
+        \\const device uchar *scale_raw=raw+simd_broadcast_first(bases[e]);
         \\uint row_c[2]={min(col,N-1),min(col+1,N-1)};
         \\uint rblk_c[2]={row_c[0]*blocks,row_c[1]*blocks};
         \\uint pad_c[2]={meta.mode==2?row_c[0]*((4-blocks%4)%4):0u,meta.mode==2?row_c[1]*((4-blocks%4)%4):0u};
@@ -467,7 +469,7 @@ pub const lossless = struct {
         \\        for(uint c=0;c<2;c++){
         \\            uint idx=rblk_c[c]+b;
         \\            words[c]=wb[idx];
-        \\            sw[c]=m5_load_scale(meta,idx,pad_c[c],orig_c[c],scale_ptr,esc_idx,esc_val);
+        \\            sw[c]=RAW_SCALES?m5_scale(scale_raw[size_t(idx)]):m5_load_scale(meta,idx,pad_c[c],orig_c[c],scale_ptr,esc_idx,esc_val);
         \\        }
         \\        #pragma clang loop unroll(disable)
         \\        for(uint j=0;j<4;j++){
@@ -518,7 +520,7 @@ pub const lossless = struct {
         \\        for(uint c=0;c<2;c++){
         \\            uint idx=rblk_c[c]+b;
         \\            words[c]=wb[idx];
-        \\            sw[c]=m5_load_scale(meta,idx,pad_c[c],orig_c[c],scale_ptr,esc_idx,esc_val);
+        \\            sw[c]=RAW_SCALES?m5_scale(scale_raw[size_t(idx)]):m5_load_scale(meta,idx,pad_c[c],orig_c[c],scale_ptr,esc_idx,esc_val);
         \\        }
         \\        #pragma clang loop unroll(disable)
         \\        for(uint j=0;j<4;j++){
@@ -754,6 +756,7 @@ pub const lossless = struct {
         .{ .name = "X", .kind = .io_dtype, .dtypes = &.{ .bfloat16, .float32 } },
         .{ .name = "ACT_ALIGNED16", .kind = .fc_bool },
         .{ .name = "LANES", .kind = .fc_int, .ints = &.{ 8, 16 } },
+        .{ .name = "RAW_SCALES", .kind = .fc_bool },
     };
 
     pub const specs: []const custom.KernelSpec = &.{
