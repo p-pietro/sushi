@@ -471,7 +471,7 @@ pub const lossless = struct {
         \\            words[c]=wb[idx];
         \\            sw[c]=RAW_SCALES?m5_scale(scale_raw[size_t(idx)]):m5_load_scale(meta,idx,pad_c[c],orig_c[c],scale_ptr,esc_idx,esc_val);
         \\        }
-        \\        #pragma clang loop unroll(disable)
+        \\        #pragma clang loop unroll(full)
         \\        for(uint j=0;j<4;j++){
         \\            float4 a,d;
         \\            if constexpr (sizeof(x[0])==2) {
