@@ -552,6 +552,22 @@ fn readU32Le(bytes: []const u8, idx: usize) u32 {
 
 /// Losslessly decodes a Mistral 5 Mode 0/1/2 UE8M0 scale payload into flat `[rows * cols]` raw bytes,
 /// validating mode, lengths, and strictly increasing escape indices.
+/// Whether one of a byte's four 2-bit scale codes is the escape code 3.
+const scale_byte_escapes: [256]bool = blk: {
+    @setEvalBranchQuota(4096);
+    var t: [256]bool = undefined;
+    for (&t, 0..) |*e, b| e.* = (b & 3) == 3 or ((b >> 2) & 3) == 3 or ((b >> 4) & 3) == 3 or (b >> 6) == 3;
+    break :blk t;
+};
+/// A byte's four 2-bit scale codes, one in each byte of a little-endian word.
+const scale_byte_codes: [256]u32 = blk: {
+    @setEvalBranchQuota(4096);
+    var t: [256]u32 = undefined;
+    for (&t, 0..) |*e, b| e.* = (b & 3) | ((b >> 2) & 3) << 8 | ((b >> 4) & 3) << 16 | (b >> 6) << 24;
+    break :blk t;
+};
+
+/// A code byte without an escape becomes its four scales in one store; the rest goes scale by scale.
 pub fn decodeRaggedScales(
     mode: u8,
     data: []const u8,
@@ -576,15 +592,29 @@ pub fn decodeRaggedScales(
             if (data.len != need_codes) return error.InvalidScale;
             const esc_count = esc_val.len;
             if (esc_idx_bytes.len != esc_count * 4) return error.InvalidScale;
+            var words: [256]u32 = undefined;
+            for (&words, scale_byte_codes) |*w, c| {
+                w.* = @as(u32, aux[c & 3]) | @as(u32, aux[(c >> 8) & 3]) << 8 | @as(u32, aux[(c >> 16) & 3]) << 16 | @as(u32, aux[c >> 24]) << 24;
+            }
             var esc_pos: usize = 0;
-            for (0..total) |idx| {
-                const code = (data[idx >> 2] >> @intCast(2 * (idx & 3))) & 3;
-                if (code != 3) {
-                    out_raw[idx] = aux[code];
-                } else {
-                    if (esc_pos >= esc_count or readU32Le(esc_idx_bytes, esc_pos) != idx) return error.InvalidScale;
-                    out_raw[idx] = esc_val[esc_pos];
-                    esc_pos += 1;
+            var idx: usize = 0;
+            while (idx < total) {
+                const byte = data[idx >> 2];
+                if (idx + 4 <= total and !scale_byte_escapes[byte]) {
+                    std.mem.writeInt(u32, out_raw[idx..][0..4], words[byte], .little);
+                    idx += 4;
+                    continue;
+                }
+                const stop = @min(idx + 4, total);
+                while (idx < stop) : (idx += 1) {
+                    const code = (byte >> @intCast(2 * (idx & 3))) & 3;
+                    if (code != 3) {
+                        out_raw[idx] = aux[code];
+                    } else {
+                        if (esc_pos >= esc_count or readU32Le(esc_idx_bytes, esc_pos) != idx) return error.InvalidScale;
+                        out_raw[idx] = esc_val[esc_pos];
+                        esc_pos += 1;
+                    }
                 }
             }
             if (esc_pos != esc_count) return error.InvalidScale;
@@ -599,15 +629,27 @@ pub fn decodeRaggedScales(
             for (0..rows) |r| {
                 const base = aux[r];
                 const row_codes = data[r * row_stride ..][0..row_stride];
-                for (0..cols) |c| {
-                    const idx = r * cols + c;
-                    const code = (row_codes[c >> 2] >> @intCast(2 * (c & 3))) & 3;
-                    if (code != 3) {
-                        out_raw[idx] = std.math.add(u8, base, code) catch return error.InvalidScale;
-                    } else {
-                        if (esc_pos >= esc_count or readU32Le(esc_idx_bytes, esc_pos) != idx) return error.InvalidScale;
-                        out_raw[idx] = esc_val[esc_pos];
-                        esc_pos += 1;
+                // While base + 2 fits a byte, no scale of an escape-free code byte carries into the next one.
+                const whole = base <= std.math.maxInt(u8) - 2;
+                var c: usize = 0;
+                while (c < cols) {
+                    const byte = row_codes[c >> 2];
+                    if (whole and c + 4 <= cols and !scale_byte_escapes[byte]) {
+                        std.mem.writeInt(u32, out_raw[r * cols + c ..][0..4], @as(u32, base) * 0x01010101 + scale_byte_codes[byte], .little);
+                        c += 4;
+                        continue;
+                    }
+                    const stop = @min(c + 4, cols);
+                    while (c < stop) : (c += 1) {
+                        const idx = r * cols + c;
+                        const code = (byte >> @intCast(2 * (c & 3))) & 3;
+                        if (code != 3) {
+                            out_raw[idx] = std.math.add(u8, base, code) catch return error.InvalidScale;
+                        } else {
+                            if (esc_pos >= esc_count or readU32Le(esc_idx_bytes, esc_pos) != idx) return error.InvalidScale;
+                            out_raw[idx] = esc_val[esc_pos];
+                            esc_pos += 1;
+                        }
                     }
                 }
             }
@@ -3895,6 +3937,51 @@ test "mistral5_stream: initLayerCache honors explicit LRU vs SLRU eviction polic
     }
     try t.expectEqual(cache_mod.EvictionPolicy.lru, lru_lc.cache.policy);
     try t.expectEqual(@as(u16, 0), lru_lc.cache.protected_cap);
+}
+
+test "mistral5_stream: decodeRaggedScales returns every scale of Mode 1 and Mode 2 planes with escapes at any place" {
+    const allocator = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x5ca1e);
+    const rand = prng.random();
+    for ([_][2]usize{ .{ 1, 1 }, .{ 3, 7 }, .{ 5, 48 }, .{ 9, 191 }, .{ 64, 6 }, .{ 2, 4096 } }) |shape| {
+        const rows, const cols = shape;
+        const raw = try allocator.alloc(u8, rows * cols);
+        defer allocator.free(raw);
+        const out = try allocator.alloc(u8, rows * cols);
+        defer allocator.free(out);
+
+        const lut = [4]u8{ 119, 121, 127, 0 };
+        for (raw) |*v| v.* = if (rand.uintLessThan(u8, 16) == 0) rand.int(u8) else lut[rand.uintLessThan(u8, 3)];
+        const m1 = try encodeMode1Scale(allocator, raw, lut);
+        defer allocator.free(m1.codes);
+        defer allocator.free(m1.esc_idx);
+        defer allocator.free(m1.esc_val);
+        @memset(out, 0);
+        try decodeRaggedScales(1, m1.codes, &lut, std.mem.sliceAsBytes(m1.esc_idx), m1.esc_val, rows, cols, out);
+        try std.testing.expectEqualSlices(u8, raw, out);
+
+        // Row bases up to 255: a code may only be added where the sum still fits the byte.
+        for (0..rows) |r| {
+            const base: u8 = if (r % 3 == 2) 253 + @as(u8, @intCast(r % 5 % 3)) else rand.int(u8);
+            for (raw[r * cols ..][0..cols], 0..) |*v, c| {
+                const code = rand.uintLessThan(u8, 3);
+                const near = c == 0 or (rand.uintLessThan(u8, 16) != 0 and base <= 255 - code);
+                v.* = if (c == 0) base else if (near) base + code else base +% (3 + rand.uintLessThan(u8, 253));
+            }
+        }
+        const m2 = try encodeMode2Scale(allocator, raw, rows, cols);
+        defer allocator.free(m2.row_base);
+        defer allocator.free(m2.codes);
+        defer allocator.free(m2.esc_idx);
+        defer allocator.free(m2.esc_val);
+        @memset(out, 0);
+        try decodeRaggedScales(2, m2.codes, m2.row_base, std.mem.sliceAsBytes(m2.esc_idx), m2.esc_val, rows, cols, out);
+        try std.testing.expectEqualSlices(u8, raw, out);
+        if (m2.esc_idx.len != 0) {
+            m2.esc_idx[m2.esc_idx.len - 1] +%= 1;
+            try expectError(error.InvalidScale, decodeRaggedScales(2, m2.codes, m2.row_base, std.mem.sliceAsBytes(m2.esc_idx), m2.esc_val, rows, cols, out));
+        }
+    }
 }
 
 test "mistral5_stream: decodeRaggedScales mode 2 rejects wrapping base+code" {
