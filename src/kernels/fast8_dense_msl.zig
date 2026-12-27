@@ -322,7 +322,7 @@ const four_dot =
     \\  const device int8_t* w2 = w_base + int64_t(K) * 2;
     \\  const device int8_t* w3 = w_base + int64_t(K) * 3;
     \\  if ((K & 511) == 0) {
-    \\    #pragma clang loop unroll_count(2)
+    \\    #pragma clang loop unroll(disable)
     \\    for (int j = int(l) * 16; j < K; j += 512) {
     \\      float4 x0, x1, x2, x3;
     \\      if constexpr (sizeof(T) == 2) {
@@ -367,7 +367,7 @@ const four_dot =
     \\      }
     \\    }
     \\  } else {
-    \\    #pragma clang loop unroll_count(2)
+    \\    #pragma clang loop unroll(disable)
     \\    for (int j = int(l) * 8; j < K; j += 256) {
     \\      float4 x0, x1;
     \\      if constexpr (sizeof(T) == 2) {
@@ -830,7 +830,7 @@ pub const GEMV_W8A16_SOURCE: [:0]const u8 = GEMV_FOUR ++
     \\    float acc0[BM_V] = {}, acc1[BM_V] = {}, acc2[BM_V] = {}, acc3[BM_V] = {};
     \\    if (row_base + BM_V <= M) {
     \\      if ((K & 511) == 0) {
-    \\        #pragma clang loop unroll_count(2)
+    \\        #pragma clang loop unroll(disable)
     \\        for (int j = int(l) * 16; j < K; j += 512) {
     \\          const uint4 z0 = *(const device uint4*)(w0 + j);
     \\          const uint4 z1 = *(const device uint4*)(w1 + j);
@@ -852,7 +852,7 @@ pub const GEMV_W8A16_SOURCE: [:0]const u8 = GEMV_FOUR ++
     \\          }
     \\        }
     \\      } else {
-    \\        #pragma clang loop unroll_count(2)
+    \\        #pragma clang loop unroll(disable)
     \\        for (int j = int(l) * 8; j < K; j += 256) {
     \\          const uint2 z0 = *(const device uint2*)(w0 + j);
     \\          const uint2 z1 = *(const device uint2*)(w1 + j);
@@ -944,7 +944,7 @@ pub const GEMV_W8A16_SOURCE: [:0]const u8 = GEMV_FOUR ++
     \\  float acc0[BM_V] = {}, acc1[BM_V] = {};
     \\  if (row_base + BM_V <= M) {
     \\    if ((K & 511) == 0) {
-    \\      #pragma clang loop unroll_count(BM_V <= 2 ? 2 : 1)
+    \\      #pragma clang loop unroll(disable)
     \\      for (int j = int(l) * 16; j < K; j += 512) {
     \\        const uint4 z0 = *(const device uint4*)(w0 + j);
     \\        const uint4 z1 = *(const device uint4*)(w1 + j);
@@ -960,7 +960,7 @@ pub const GEMV_W8A16_SOURCE: [:0]const u8 = GEMV_FOUR ++
     \\        }
     \\      }
     \\    } else {
-    \\      #pragma clang loop unroll_count(BM_V <= 2 ? 2 : 1)
+    \\      #pragma clang loop unroll(disable)
     \\      for (int j = int(l) * 8; j < K; j += 256) {
     \\        const uint2 z0 = *(const device uint2*)(w0 + j);
     \\        const uint2 z1 = *(const device uint2*)(w1 + j);
