@@ -677,9 +677,11 @@ fn gemvW8A16(
         @min(rows, 8);
     // Use NR=4 (16 rows/TG, coalesced half4 scales + 4x x-reuse) on wide N for BM_V <= 2;
     // NR=2 (8 rows/TG, coalesced half2 scales + 2x x-reuse) on mid/wide N for BM_V = 1..8; NR=1 otherwise.
+    // Without matrix_g17 two rows are quicker on NR=2 than on NR=4 (M2 Ultra: 24.6 against 26.3 ms a forward).
+    const nr4_rows: c_int = if (@import("sushi_device").current().has(.matrix_g17)) 2 else 1;
     const nr: c_int = if (rope != null)
         (if (rows == 1 and wi.n >= 1280) @as(c_int, 4) else 2)
-    else if (bm_v <= 2 and @mod(wi.n, 4) == 0 and @as(i64, wi.n) * @as(i64, wi.groups) >= 2560)
+    else if (bm_v <= nr4_rows and @mod(wi.n, 4) == 0 and @as(i64, wi.n) * @as(i64, wi.groups) >= 2560)
         4
     else if (@mod(wi.n, 2) == 0 and @as(i64, wi.n) * @as(i64, wi.groups) >= 1280)
         2
@@ -2804,11 +2806,12 @@ test "fast8_dense: non-NAX R=1..8 multi-row GEMV (NR=1/2/4) and fused greedyArgm
         }
     }
 
-    // 1b. Bit-exact M=1 vs M=2..8 row parity for Nano-95B K=768, N=3072 (`uint2` K%512!=0 path).
-    {
-        const k_up: usize = 768;
-        const n_up: usize = 3072;
-        const wt_up = try makeSyntheticFast8Weight(al, n_up, k_up, 128, 0xF380);
+    // 1b. Bit-exact M=1 vs M=2..8 row parity for Nano-95B K=768, N=3072 (`uint2` K%512!=0 path) and for a
+    // K%512==0 shape (`uint4` path), where without matrix_g17 one row takes NR=4 and two rows NR=2.
+    for ([_][2]usize{ .{ 768, 3072 }, .{ 1024, 2560 } }) |shape| {
+        const k_up: usize = shape[0];
+        const n_up: usize = shape[1];
+        const wt_up = try makeSyntheticFast8Weight(al, n_up, k_up, 128, 0xF380 + k_up);
         defer wt_up.deinit(al);
         const inp8 = try makeSyntheticInput(al, s, &[_]c_int{ 8, @intCast(k_up) }, .bfloat16, 0xF390);
         defer {
