@@ -192,6 +192,11 @@ fn packedRow(spans: []const RaggedExpertSpan, expert: usize) usize {
 /// Per-slot tables of a ragged slab: `expert_h`, 4 offsets, scale mode, LUT, `row_off`, `esc_off`.
 const ragged_slot_table_bytes: u64 = 4 + 4 * 4 + 1 + 4 + 4 + 4;
 
+/// Pieces a ragged expert's read is cut into, so the pool's workers share one miss.
+const ragged_read_chunk: usize = 1 << 20;
+/// Reads one ragged expert takes: both weight banks, and the bytes before, between and after them.
+const ragged_reads_per_expert = 5;
+
 /// Spends `budget` bytes, or where that is less the bytes of `slots` uniform `max_h`-row slots per
 /// layer. A layer goes whole and packed (`experts` slots over `packed_rows`), cheapest first, while
 /// every other layer keeps at least `slots`; the bytes left over become extra slots for the rest.
@@ -1080,7 +1085,10 @@ pub const StreamEngine = struct {
                 .allow_auto = slots < num_experts and expert_plan.shared().pick_tolerance == 0,
             }),
             .fds = fds,
-            .io_pool = expert_io.IoPool.init(allocator, expert_io.IoPool.default_workers),
+            .io_pool = if (layout == .ragged)
+                expert_io.IoPool.initWithChunk(allocator, expert_io.IoPool.default_workers, ragged_read_chunk)
+            else
+                expert_io.IoPool.init(allocator, expert_io.IoPool.default_workers),
             .layers = layers,
             .pair1_spans = pair1_spans,
             .dense_spans = dense_spans,
@@ -2444,18 +2452,21 @@ pub const StreamEngine = struct {
                 return total_bytes;
             },
             .ragged => |b| {
-                // Chunk ragged misses so all parallel reads fit inside `self.ragged_bounce`.
+                // The weight banks are read straight into their slot, each piece copied by the worker that read
+                // it; only the scale bytes around them pass through `self.ragged_bounce`, in chunks that fit it.
                 var total_bytes: u64 = 0;
                 var i: usize = 0;
                 var ops: [512]expert_io.ReadOp = undefined;
                 var bounce_offs: [512]usize = undefined;
+                const expert_h_slice = std.mem.bytesAsSlice(u32, slab_bytes[b.off_expert_h..][0 .. @as(usize, lc.slots) * 4]);
+                const l_dim: usize = self.latent_dim;
+                const layer_spans = self.ragged_spans[moe_idx * self.num_experts ..][0..self.num_experts];
 
                 while (i < misses.len) {
                     var chunk_end = i;
                     var bounce_pos: usize = 0;
-                    while (chunk_end < misses.len) {
-                        const span = self.ragged_spans[self.spanIndex(moe_idx, misses[chunk_end].expert)];
-                        const need: usize = span.total_len;
+                    while (chunk_end < misses.len and (chunk_end - i + 1) * ragged_reads_per_expert <= ops.len) {
+                        const need: usize = layer_spans[misses[chunk_end].expert.index()].total_len;
                         if (bounce_pos + need > self.ragged_bounce.len) {
                             if (chunk_end == i) {
                                 // Grow bounce if a single expert somehow exceeded initial cap.
@@ -2470,30 +2481,9 @@ pub const StreamEngine = struct {
 
                     var n_ops: usize = 0;
                     for (i..chunk_end) |k| {
-                        const span = self.ragged_spans[self.spanIndex(moe_idx, misses[k].expert)];
-                        if (span.total_len == 0) continue;
-                        ops[n_ops] = .{
-                            .fd = self.fds[span.file_idx],
-                            .offset = span.start,
-                            .dst = self.ragged_bounce[bounce_offs[k]..][0..span.total_len],
-                        };
-                        n_ops += 1;
-                        total_bytes += span.total_len;
-                    }
-                    if (n_ops > 0) {
-                        sortReadOps(ops[0..n_ops]);
-                        try self.io_pool.readBatch(ops[0..n_ops]);
-                    }
-
-                    // Unpack weights and losslessly decode Mode 0/1/2 scales into Mode-0 slot storage.
-                    const expert_h_slice = std.mem.bytesAsSlice(u32, slab_bytes[b.off_expert_h..][0 .. @as(usize, lc.slots) * 4]);
-                    const l_dim: usize = self.latent_dim;
-                    const layer_spans = self.ragged_spans[moe_idx * self.num_experts ..][0..self.num_experts];
-                    for (i..chunk_end) |k| {
                         const m_entry = misses[k];
                         const s = m_entry.slot.index();
                         const span = layer_spans[m_entry.expert.index()];
-                        const raw = self.ragged_bounce[bounce_offs[k]..][0..span.total_len];
                         const row = if (b.is_packed) packedRow(layer_spans, m_entry.expert.index()) else s * b.max_h;
                         const held: usize = if (b.is_packed) heldRows(span.h) else b.max_h;
                         if (b.is_packed) {
@@ -2501,23 +2491,52 @@ pub const StreamEngine = struct {
                         }
                         const w1_dst = slab_bytes[b.off_w1 + row * (l_dim / 2) ..][0 .. held * (l_dim / 2)];
                         const w2_dst = slab_bytes[b.off_w2 + row * (l_dim / 2) ..][0 .. held * (l_dim / 2)];
-                        const ws1_dst = slab_bytes[b.off_ws1 + row * (l_dim / 32) ..][0 .. held * (l_dim / 32)];
-                        const ws2_dst = slab_bytes[b.off_ws2 + row * (l_dim / 32) ..][0 .. held * (l_dim / 32)];
                         if (span.h == 0) {
                             // Dead ragged expert: install 1 neutral 32-row zero block with scale 127.
                             expert_h_slice[s] = 32;
                             @memset(w1_dst[0 .. 32 * (l_dim / 2)], 0);
-                            @memset(ws1_dst[0 .. 32 * (l_dim / 32)], 127);
+                            @memset(slab_bytes[b.off_ws1 + row * (l_dim / 32) ..][0 .. 32 * (l_dim / 32)], 127);
                             @memset(w2_dst[0 .. l_dim * 16], 0);
-                            @memset(ws2_dst[0..l_dim], 127);
+                            @memset(slab_bytes[b.off_ws2 + row * (l_dim / 32) ..][0..l_dim], 127);
                             continue;
                         }
                         expert_h_slice[s] = span.h;
+                        const fd = self.fds[span.file_idx];
+                        const raw = self.ragged_bounce[bounce_offs[k]..][0..span.total_len];
+                        const first_w1 = span.w1_rel <= span.w2_rel;
+                        const lo: [2]usize = if (first_w1) .{ span.w1_rel, span.w1_len } else .{ span.w2_rel, span.w2_len };
+                        const hi: [2]usize = if (first_w1) .{ span.w2_rel, span.w2_len } else .{ span.w1_rel, span.w1_len };
+                        if (lo[0] + lo[1] > hi[0] or hi[0] + hi[1] > raw.len or span.w1_len > w1_dst.len or span.w2_len > w2_dst.len) return error.InvalidGeometry;
+                        const parts = [ragged_reads_per_expert]struct { rel: usize, dst: []u8 }{
+                            .{ .rel = span.w1_rel, .dst = w1_dst[0..span.w1_len] },
+                            .{ .rel = span.w2_rel, .dst = w2_dst[0..span.w2_len] },
+                            .{ .rel = 0, .dst = raw[0..lo[0]] },
+                            .{ .rel = lo[0] + lo[1], .dst = raw[lo[0] + lo[1] .. hi[0]] },
+                            .{ .rel = hi[0] + hi[1], .dst = raw[hi[0] + hi[1] ..] },
+                        };
+                        for (parts) |part| {
+                            if (part.dst.len == 0) continue;
+                            ops[n_ops] = .{ .fd = fd, .offset = span.start + part.rel, .dst = part.dst };
+                            n_ops += 1;
+                        }
+                        total_bytes += span.total_len;
+                    }
+                    if (n_ops > 0) {
+                        sortReadOps(ops[0..n_ops]);
+                        try self.io_pool.readBatch(ops[0..n_ops]);
+                    }
+
+                    // Losslessly decode Mode 0/1/2 scales into Mode-0 slot storage.
+                    for (i..chunk_end) |k| {
+                        const m_entry = misses[k];
+                        const span = layer_spans[m_entry.expert.index()];
+                        if (span.h == 0) continue;
+                        const raw = self.ragged_bounce[bounce_offs[k]..][0..span.total_len];
+                        const row = if (b.is_packed) packedRow(layer_spans, m_entry.expert.index()) else m_entry.slot.index() * b.max_h;
+                        const held: usize = if (b.is_packed) heldRows(span.h) else b.max_h;
                         const h: usize = span.h;
-                        @memcpy(w1_dst[0..span.w1_len], raw[span.w1_rel..][0..span.w1_len]);
-                        @memcpy(w2_dst[0..span.w2_len], raw[span.w2_rel..][0..span.w2_len]);
-                        try unpackRaggedScale(raw, span.ws1, h, l_dim / 32, ws1_dst);
-                        try unpackRaggedScale(raw, span.ws2, l_dim, h / 32, ws2_dst);
+                        try unpackRaggedScale(raw, span.ws1, h, l_dim / 32, slab_bytes[b.off_ws1 + row * (l_dim / 32) ..][0 .. held * (l_dim / 32)]);
+                        try unpackRaggedScale(raw, span.ws2, l_dim, h / 32, slab_bytes[b.off_ws2 + row * (l_dim / 32) ..][0 .. held * (l_dim / 32)]);
                     }
                     i = chunk_end;
                 }
