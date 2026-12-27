@@ -3055,6 +3055,8 @@ const empty_scales: lossless.Scales = .{
     .esc_off = api.none,
     .esc_idx = api.none,
     .esc_val = api.none,
+    // A slot holds what `decodeRaggedScales` wrote: Mode-0 bytes.
+    .raw_only = true,
 };
 
 fn finishLayerCache(

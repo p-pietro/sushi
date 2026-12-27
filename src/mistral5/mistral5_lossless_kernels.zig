@@ -21,6 +21,8 @@ pub const Scales = struct {
     esc_off: Arr,
     esc_idx: Arr,
     esc_val: Arr,
+    /// Every expert's scales are Mode-0 bytes in `raw`, so the decode kernels drop their code and escape paths.
+    raw_only: bool = false,
 };
 
 /// Loader validates H in 32..7168 (step 32), offsets, scale streams and
@@ -149,6 +151,7 @@ const Plan = struct {
         const act_aligned16 = if (api.engine.byteOffset(x)) |off| off % 16 == 0 else false;
         try cfg.addTemplate("ACT_ALIGNED16", .{ .boolean = act_aligned16 });
         try cfg.addTemplate("LANES", .{ .int = p.decodeLanes(up) });
+        try cfg.addTemplate("RAW_SCALES", .{ .boolean = (if (up) p.bank.ws1 else p.bank.ws2).raw_only });
         if (p.groups) |g| return api.launch1(try kernel(specs[7]), &(args ++ .{g}), &cfg);
         return api.launch1(try kernel(specs[0]), &(args ++ .{p.ids}), &cfg);
     }
@@ -919,6 +922,79 @@ test "mistral5 grouped decode preserves bit-exact parity for count 1, 2, 3, 4, 5
             defer api.free(h_u_grp);
             try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try api.data(f32, h_ind)), std.mem.sliceAsBytes(try api.data(f32, h_u_ref)));
             try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try api.data(f32, h_ind)), std.mem.sliceAsBytes(try api.data(f32, h_u_grp)));
+        }
+    }
+}
+
+test "mistral5 ragged decode with raw-only scales keeps the bits of the mode-aware path, single and grouped" {
+    try api.requireGpu();
+    const was = api.engine.enabled;
+    api.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = api.enter(api.stream());
+    defer scope.end();
+
+    const n = 128;
+    var rng = std.Random.DefaultPrng.init(2027);
+    var values: [8 * n]f32 = undefined;
+    for (&values) |*v| v.* = rng.random().float(f32) * 2 - 1;
+    var bytes: [n * n]u8 = undefined;
+    rng.random().bytes(&bytes);
+    const w = try api.newData(&bytes, &.{bytes.len}, .uint8);
+    defer api.free(w);
+    // Two Mode-0 experts with their own weights and scales, among them the zero exponent.
+    var scale_bytes: [2 * n * 4]u8 = undefined;
+    for (&scale_bytes, 0..) |*b, i| b.* = if (i % 37 == 0) 0 else 112 + rng.random().uintLessThan(u8, 16);
+    const raw = try api.newData(&scale_bytes, &.{scale_bytes.len}, .uint8);
+    defer api.free(raw);
+    const widths = try api.newData(&[_]u32{ n, n }, &.{2}, .uint32);
+    defer api.free(widths);
+    const w_offs = try api.newData(&[_]u32{ 0, n * n / 2 / 16 }, &.{2}, .uint32);
+    defer api.free(w_offs);
+    const s_offs = try api.newData(&[_]u32{ 0, n * 4 }, &.{2}, .uint32);
+    defer api.free(s_offs);
+    const zero = try api.newData(&[_]u32{ 0, 0, 0 }, &.{3}, .uint32);
+    defer api.free(zero);
+    const zero2 = try api.newData(&[_]u32{ 0, 0 }, &.{2}, .uint32);
+    defer api.free(zero2);
+    const modes = try api.newData(&[_]u8{ 0, 0 }, &.{2}, .uint8);
+    defer api.free(modes);
+    const table = try api.newData(&@as([8]u8, @splat(0)), &.{8}, .uint8);
+    defer api.free(table);
+    const coded = Scales{ .raw = raw, .codes = raw, .scale_mode = modes, .lut = table, .row_base = raw, .row_off = zero2, .esc_off = zero, .esc_idx = zero, .esc_val = table };
+    var plain = coded;
+    plain.raw_only = true;
+    const bank = RaggedBank{ .max_h = n, .expert_h = widths, .w1_data = w, .w2_data = w, .w1_offs16 = w_offs, .w2_offs16 = w_offs, .ws1_offs = s_offs, .ws2_offs = s_offs, .ws1 = coded, .ws2 = coded };
+    var raw_bank = bank;
+    raw_bank.ws1 = plain;
+    raw_bank.ws2 = plain;
+
+    for ([_]c_int{ 1, 3, 5 }) |count| {
+        var routes: [8]u32 = @splat(0);
+        if (count >= 2) routes[0] = 1;
+        const ids = try api.newData(&routes, &.{ count, 1 }, .uint32);
+        defer api.free(ids);
+        const x_f32 = try api.newData(&values, &.{ count, n }, .float32);
+        defer api.free(x_f32);
+        const x = try api.astype(x_f32, .bfloat16);
+        defer api.free(x);
+        const groups = try groupSmall(ids, count, 3);
+        defer api.free(groups);
+        var outs: [2][2]Arr = @splat(@splat(api.none));
+        defer for (outs) |pair| for (pair) |a| api.free(a);
+        for ([_]RaggedBank{ bank, raw_bank }, &outs) |b, *pair| {
+            var p = Plan{ .bank = b, .ids = ids, .l = n, .topk = 1, .rows = count, .limit = 16 };
+            const h = try p.project(x, true);
+            defer api.free(h);
+            pair[0] = try p.project(h, false);
+            p.groups = groups;
+            const h_grp = try p.project(x, true);
+            defer api.free(h_grp);
+            pair[1] = try p.project(h_grp, false);
+        }
+        const want = std.mem.sliceAsBytes(try api.data(f32, outs[0][0]));
+        for ([_]Arr{ outs[0][1], outs[1][0], outs[1][1] }) |got| {
+            try std.testing.expectEqualSlices(u8, want, std.mem.sliceAsBytes(try api.data(f32, got)));
         }
     }
 }
