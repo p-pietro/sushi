@@ -192,6 +192,9 @@ fn packedRow(spans: []const RaggedExpertSpan, expert: usize) usize {
 /// Per-slot tables of a ragged slab: `expert_h`, 4 offsets, scale mode, LUT, `row_off`, `esc_off`.
 const ragged_slot_table_bytes: u64 = 4 + 4 * 4 + 1 + 4 + 4 + 4;
 
+/// Pieces a ragged expert's read is cut into, so the pool's workers share one miss.
+const ragged_read_chunk: usize = 1 << 20;
+
 /// Spends `budget` bytes, or where that is less the bytes of `slots` uniform `max_h`-row slots per
 /// layer. A layer goes whole and packed (`experts` slots over `packed_rows`), cheapest first, while
 /// every other layer keeps at least `slots`; the bytes left over become extra slots for the rest.
@@ -1175,7 +1178,10 @@ pub const StreamEngine = struct {
                 .allow_auto = slots < num_experts and expert_plan.shared().pick_tolerance == 0,
             }),
             .fds = fds,
-            .io_pool = expert_io.IoPool.init(allocator, expert_io.IoPool.default_workers),
+            .io_pool = if (layout == .ragged)
+                expert_io.IoPool.initWithChunk(allocator, expert_io.IoPool.default_workers, ragged_read_chunk)
+            else
+                expert_io.IoPool.init(allocator, expert_io.IoPool.default_workers),
             .layers = layers,
             .pair1_spans = pair1_spans,
             .dense_spans = dense_spans,
