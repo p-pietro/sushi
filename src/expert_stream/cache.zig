@@ -166,6 +166,9 @@ pub const GroupCache = struct {
     protected_cap: u16 = 0,
     protected_count: u16 = 0,
     policy: EvictionPolicy = .slru,
+    /// One value per expert while set: a demand miss then evicts the unpinned resident with the lowest one
+    /// (the oldest of equals) instead of following the policy. Borrowed; the caller clears it.
+    keep_rank: []const f32 = &.{},
 
     pub fn empty(allocator: std.mem.Allocator) GroupCache {
         return .{
@@ -457,8 +460,25 @@ pub const GroupCache = struct {
         return best_prob orelse best_pf orelse best_prot;
     }
 
+    fn pickLowestRank(self: *const GroupCache, pinned_last: []const usize) ?u16 {
+        var best: ?u16 = null;
+        for (self.slot_to_expert, 0..) |e, i| {
+            if (self.isPinned(i, pinned_last)) continue;
+            if (best) |b| {
+                const rank = self.keep_rank[e];
+                const best_rank = self.keep_rank[self.slot_to_expert[b]];
+                if (rank > best_rank or (rank == best_rank and self.ages[i] >= self.ages[b])) continue;
+            }
+            best = @intCast(i);
+        }
+        return best;
+    }
+
     fn victim(self: *const GroupCache, pinned_last: []const usize) u16 {
         if (findEmptySlot(self.slot_to_expert)) |empty_slot| return empty_slot;
+        if (self.keep_rank.len != 0) {
+            if (self.pickLowestRank(pinned_last)) |slot| return slot;
+        }
         if (self.pickLruVictim(pinned_last, false)) |slot| return slot;
         if (self.protected_cap > 0) {
             var best_prob: ?u16 = null;
@@ -3083,4 +3103,30 @@ test "GroupCache.resolveIntoPinned caps admission and enters workspace when hits
         try t.expectEqual(std.math.maxInt(usize), scratch.last[1]);
         try t.expectEqual(std.math.maxInt(usize), scratch.last[2]);
     }
+}
+
+test "GroupCache.keep_rank evicts the lowest-ranked unpinned resident, then follows the policy again once cleared" {
+    const allocator = std.testing.allocator;
+    var cache = try GroupCache.init(allocator, 4, 8);
+    defer cache.deinit();
+    var scratch: RouteScratch = .{};
+    defer scratch.deinit(allocator);
+    const fill = struct {
+        fn run(c: *GroupCache, s: *RouteScratch, a: std.mem.Allocator, experts: []const u16, pinned: []const u16) !void {
+            try s.begin(a, experts.len, 8);
+            defer s.end();
+            const res = try c.resolveIntoPinned(s, experts, pinned, false);
+            for (res.bindings) |b| c.markReady(b.slot.?);
+        }
+    }.run;
+    try fill(&cache, &scratch, allocator, &.{ 0, 1, 2, 3 }, &.{});
+    const rank = [8]f32{ 5, 1, 9, 2, 0, 0, 0, 0 };
+    cache.keep_rank = &rank;
+    try fill(&cache, &scratch, allocator, &.{4}, &.{1}); // 1 ranks lowest but is pinned
+    try std.testing.expect(cache.expert_to_slot[3] < 0 and cache.expert_to_slot[1] >= 0);
+    try fill(&cache, &scratch, allocator, &.{5}, &.{});
+    try std.testing.expect(cache.expert_to_slot[4] < 0 and cache.expert_to_slot[0] >= 0);
+    cache.keep_rank = &.{};
+    try fill(&cache, &scratch, allocator, &.{6}, &.{});
+    try std.testing.expect(cache.expert_to_slot[0] < 0);
 }

@@ -302,6 +302,7 @@ pub const GroupCacheClient = struct {
     protected_cap: u16 = 0,
     protected_count: u16 = 0,
     policy: EvictionPolicyClient = .slru,
+    keep_rank: []const f32 = &.{},
 
     pub fn empty(allocator: std.mem.Allocator) GroupCacheClient {
         return .{

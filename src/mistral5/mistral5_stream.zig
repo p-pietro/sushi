@@ -497,6 +497,9 @@ const LayerCache = struct {
     /// A recent miss made the early-route path (fill overlaps latent/shared) cheaper than a speculative hit probe.
     prefer_early: bool = false,
     pinned: bool = false,
+    /// How much recent decode steps used each expert: a pick adds `heat_step`, which grows per step so older picks fade.
+    heat: [512]f32 = @splat(0),
+    heat_step: f32 = 1,
     router_bias_src_ctx: ?*anyopaque = null,
     router_bias_src_gen: u32 = 0,
     router_bias_src_store: ?*const anyopaque = null,
@@ -510,6 +513,29 @@ const LayerCache = struct {
 
     inline fn specSlotOf(self: *const LayerCache, local: LocalExpertId) CacheSlotId {
         return CacheSlotId.fromCacheMapping(self.spec_host[local.index()]);
+    }
+
+    /// Counts one decode step's picks, repeats across its rows included.
+    fn noteDecode(self: *LayerCache, ids: []const u32) void {
+        for (ids) |e| {
+            if (e < self.cache.expert_to_slot.len) self.heat[e] += self.heat_step;
+        }
+        self.heat_step *= heat_growth;
+        if (self.heat_step > 1e20) {
+            for (&self.heat) |*h| h.* /= self.heat_step;
+            self.heat_step = 1;
+        }
+    }
+
+    /// Orders resident experts coldest first, so the slots a wide batch refills are those decode uses least.
+    fn coldestFirst(self: *const LayerCache, hits: []LocalExpertId) void {
+        std.sort.pdq(LocalExpertId, hits, self, struct {
+            fn less(lc: *const LayerCache, a: LocalExpertId, b: LocalExpertId) bool {
+                const ha = lc.heat[a.index()];
+                const hb = lc.heat[b.index()];
+                return if (ha != hb) ha < hb else a.index() < b.index();
+            }
+        }.less);
     }
 
     fn refreshSpec(self: *LayerCache) void {
@@ -537,6 +563,11 @@ const LayerCache = struct {
         }
     }
 };
+
+/// Widest batch that counts as decode: the speculative route's bound.
+const decode_max_rows: usize = 7;
+/// A pick loses half its weight in about 140 decode steps.
+const heat_growth: f32 = 1.005;
 
 pub const MissEntry = struct {
     expert: LocalExpertId,
@@ -1559,6 +1590,7 @@ pub const StreamEngine = struct {
             count += 1;
         }
         lc.prefer_early = false;
+        lc.noteDecode(ids);
         self.recordSpecHit(lc, count);
         return true;
     }
@@ -1597,7 +1629,7 @@ pub const StreamEngine = struct {
         if (moe_idx >= self.layers.len) return false;
         const lc = &self.layers[moe_idx];
         if (lc.spec_ready >= self.num_experts) return false;
-        if (rows > 7 or !self.route_spec or lc.spec_ready < top_k or self.layerBiasForRows(moe_idx, rows) > 0) return true;
+        if (rows > decode_max_rows or !self.route_spec or lc.spec_ready < top_k or self.layerBiasForRows(moe_idx, rows) > 0) return true;
         return lc.prefer_early;
     }
 
@@ -1666,7 +1698,7 @@ pub const StreamEngine = struct {
             (self.latent_dim % 64 == 0) and (self.max_hidden_dim % 64 == 0);
 
         const full = lc.spec_ready == self.num_experts;
-        const speculate = self.route_spec and eff_bias == 0 and lc.spec_ready >= topk and (full or t <= 7);
+        const speculate = self.route_spec and eff_bias == 0 and lc.spec_ready >= topk and (full or t <= decode_max_rows);
         const host_ids = if (speculate) blk: {
             // Separate the router writer from the speculative readers so only the former must retire on a hit.
             if (!full) try api.asyncEval(&routes);
@@ -1755,6 +1787,11 @@ pub const StreamEngine = struct {
         var hits: usize = 0;
         while (hits < unique_count and cached_mask[unique[hits].index()]) hits += 1;
         if (lc.pinned and hits != unique_count) return error.PinnedLayerMiss;
+        if (t > decode_max_rows) {
+            lc.coldestFirst(unique[0..hits]);
+            lc.cache.keep_rank = lc.heat[0..self.num_experts];
+        } else lc.noteDecode(host_ids);
+        defer lc.cache.keep_rank = &.{};
         // A full hit slab leaves no safe destination until its readers retire.
         const split = self.layout != .pair1 and hits > 0 and hits < @min(unique_count, lc.slots);
         if (!split and unique_count <= lc.slots and lc.slots >= topk) {
@@ -1992,7 +2029,7 @@ pub const StreamEngine = struct {
             (self.latent_dim % 64 == 0) and (self.max_hidden_dim % 64 == 0);
 
         const full = lc.spec_ready == self.num_experts;
-        const speculate = self.route_spec and lc.spec_ready >= topk and (full or t <= 7);
+        const speculate = self.route_spec and lc.spec_ready >= topk and (full or t <= decode_max_rows);
         const host_ids = if (speculate) blk: {
             if (!full) try api.asyncEval(&.{ local_ids, local_weights });
             const local = api.core_mod.handle(try api.ops_mod.take(api.core_mod.of(lc.spec_map), api.core_mod.of(local_ids), 0));
@@ -2298,6 +2335,9 @@ pub const StreamEngine = struct {
         var hits: usize = 0;
         while (hits < unique_count and cached_mask[unique[hits].index()]) hits += 1;
         if (lc.pinned and hits != unique_count) return error.PinnedLayerMiss;
+        lc.coldestFirst(unique[0..hits]);
+        lc.cache.keep_rank = lc.heat[0..self.num_experts];
+        defer lc.cache.keep_rank = &.{};
 
         const dense_nax_geom = self.layout == .dense and (self.latent_dim % 64 == 0) and (self.max_hidden_dim % 64 == 0);
         const split = self.layout != .pair1 and hits > 0 and hits < @min(unique_count, lc.slots);
@@ -3939,6 +3979,31 @@ test "mistral5_stream: compacted ragged MXFP4 parity vs resident (Mode 0/1/2, de
             try std.testing.expect(try maxAbsDiffBf16(ref, got) < 1e-4);
         }
         if (cache_slots == 9) {
+            // A wide batch over every expert refills the slots decode uses least, and the output keeps its bits.
+            const keep = try StreamEngine.init(allocator, io, model_dir, &c, cache_slots, 0);
+            defer keep.deinit();
+            const hot = [_]usize{ 1, 3 }; // as many as stay when 7 of 9 slots refill
+            for (0..40) |i| {
+                const one = try synthInputs(allocator, rng, 1, L, E, &.{ hot[0], hot[1], 4 + i % 12, 4 + (i + 5) % 12 });
+                defer one.deinit();
+                const out = try keep.routedLatent(0, one.latent, one.logits, one.bias, one.norm, 1e-5, opts);
+                defer api.free(out);
+                try api.eval(out);
+            }
+            const wide = try synthInputs(allocator, rng, 64, L, E, null);
+            defer wide.deinit();
+            for (0..3) |_| {
+                const got = try keep.routedLatent(0, wide.latent, wide.logits, wide.bias, wide.norm, 1e-5, opts);
+                defer api.free(got);
+                const ref = try moe_mod.routedLatent(wide.latent, wide.logits, wide.bias, res_bank, wide.norm, 1e-5, opts);
+                defer api.free(ref);
+                try api.eval(got);
+                try api.eval(ref);
+                try std.testing.expectEqualSlices(u16, try api.data(u16, ref), try api.data(u16, got));
+                for (hot) |e| try std.testing.expect(keep.layers[0].cache.expert_to_slot[e] >= 0);
+                try std.testing.expectEqual(@as(usize, 0), keep.layers[0].cache.keep_rank.len);
+            }
+
             // Overflow overlap (slots < unique < 2*slots) must stay byte-identical to the
             // resident route: wave A/B split the first block while wave C refills A's slots.
             const probe = try StreamEngine.init(allocator, io, model_dir, &c, cache_slots, 0);
